@@ -1,0 +1,89 @@
+# アプリコードの CI（ゴールデンパスから払い出し）
+#  PR・main への push : テスト＋カバレッジ判定・コードのスキャン・ライブラリのスキャン・イメージのスキャン
+#  タグ（v*）の push  : 上の4つがすべて通ったら、コンテナイメージを GHCR に公開する
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: テストとカバレッジ判定
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest pytest-cov
+      - name: テストを実行してカバレッジを測る
+        run: pytest -v --cov --cov-report=term-missing
+      - name: カバレッジ判定（品質ルール）
+        run: python tools/check_coverage.py
+
+  sast:
+    name: コードのスキャン（Bandit）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install bandit
+      # 重要度「中」以上の問題があれば失敗
+      - run: bandit -r app -ll
+
+  deps:
+    name: ライブラリのスキャン（pip-audit）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      # requirements.txt のライブラリに、既知の脆弱性があれば失敗
+      - run: pip-audit -r requirements.txt
+
+  image-scan:
+    name: イメージのスキャン（Trivy）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t app:scan .
+      # 修正版が出ている「緊急（CRITICAL）」の脆弱性があれば失敗
+      - run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
+          aquasec/trivy:0.58.1 image
+          --db-repository mirror.gcr.io/aquasec/trivy-db:2
+          --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+          app:scan
+
+  publish:
+    name: イメージの公開（タグのとき）
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, sast, deps, image-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: GHCR にログイン
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: ビルドして公開
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME}"
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "## 公開したイメージ" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"

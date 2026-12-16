@@ -1,0 +1,7 @@
+# カバレッジの測り方（合否の基準は quality-rules.toml に置く）
+[run]
+source = app
+branch = True
+
+[report]
+show_missing = True
